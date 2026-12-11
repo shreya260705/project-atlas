@@ -1,9 +1,10 @@
 /**
- * PROJECT ATLAS — Dynamic Fault-Resilient Mission Controller (Level 1)
+ * PROJECT ATLAS — Optimized Dynamic Fault-Resilient Mission Controller (Level 2)
  *
- * Dynamically scans the environment, plans collision-free 3D/joint-space paths
- * around arbitrary obstacles (checking swept collisions for all links, gripper,
- * and carried object), and recovers from sensor uncertainty and gripper slip faults.
+ * Dynamically scans the environment, plans minimum-joint-distance collision-free
+ * 3D/joint-space paths around arbitrary obstacles (checking swept collisions for
+ * all links, gripper, and carried object), and recovers from sensor uncertainty
+ * and gripper slip faults.
  *
  * @param {ReturnType<import('../../packages/robot-tools/index.js').createRobotTools>} tools
  * @param {{ scenarioId?: string, seed?: number }} [context]
@@ -12,6 +13,14 @@
 function isSegmentFree(tools, fromJoints, toJoints, safetyMargin = 0.005) {
   const res = tools.checkCollision({ fromJoints, toJoints }, { safetyMargin });
   return Boolean(res.ok && !res.data.colliding);
+}
+
+function jointDistance(a, b) {
+  let sum = 0;
+  for (let i = 0; i < a.length; i++) {
+    sum += Math.abs(a[i] - b[i]);
+  }
+  return sum;
 }
 
 function getAllIKSolutions(tools, position, yaw, seedJoints) {
@@ -26,23 +35,22 @@ function getAllIKSolutions(tools, position, yaw, seedJoints) {
 
 /**
  * Generates candidate intermediate 3D waypoints for obstacle avoidance.
- * Covers high arcs, inner/outer radial detours, and lateral steps.
+ * Covers mid-corridor heights, high arcs, inner/outer radial detours, and lateral steps.
  */
 function buildCandidateWaypoints(startPos, goalPos) {
   const candidates = [];
   const midX = (startPos[0] + goalPos[0]) / 2;
   const midY = (startPos[1] + goalPos[1]) / 2;
 
-  const zLevels = [0.55, 0.68, 0.42, 0.78, 0.30];
-  const xLevels = [midX, 0.62, 0.68, 0.28, 0.20, 0.50, 0.38];
-  const yLevels = [midY, 0.0, -0.22, 0.22, -0.38, 0.38];
+  const zLevels = [0.40, 0.48, 0.56, 0.68, 0.32, 0.78];
+  const xLevels = [midX, 0.38, 0.50, 0.62, 0.28, 0.68, 0.20];
+  const yLevels = [midY, 0.0, -0.20, 0.20, -0.36, 0.36];
 
-  // Prioritize high-clearance midpoints first, then radial/lateral detours
   for (const z of zLevels) {
     candidates.push([midX, midY, z]);
   }
-  for (const x of xLevels) {
-    for (const z of [0.52, 0.65, 0.38, 0.26]) {
+  for (const z of [0.40, 0.52, 0.65, 0.30]) {
+    for (const x of xLevels) {
       for (const y of yLevels) {
         candidates.push([x, y, z]);
       }
@@ -52,8 +60,8 @@ function buildCandidateWaypoints(startPos, goalPos) {
 }
 
 /**
- * Plans a collision-free sequence of joint configurations from `startJoints`
- * to a valid IK solution for `goalPos` with `goalYaw`.
+ * Plans a minimum-joint-distance collision-free sequence of joint configurations
+ * from `startJoints` to a valid IK solution for `goalPos` with `goalYaw`.
  */
 function planJointPath(tools, startJoints, startPos, goalPos, goalYaw, safetyMargin = 0.005) {
   // 1. Try direct segment to any valid IK branch of the goal
@@ -64,28 +72,43 @@ function planJointPath(tools, startJoints, startPos, goalPos, goalYaw, safetyMar
     }
   }
 
-  // 2. Try 1-via-point paths
+  // 2. Evaluate all 1-via-point paths and pick the one with minimum joint distance
   const viaPoints = buildCandidateWaypoints(startPos, goalPos);
   const validViaNodes = [];
+  let bestPath = null;
+  let bestCost = Infinity;
 
   for (const viaPos of viaPoints) {
     const viaSols = getAllIKSolutions(tools, viaPos, goalYaw, startJoints);
     for (const qVia of viaSols) {
       if (isSegmentFree(tools, startJoints, qVia, safetyMargin)) {
-        validViaNodes.push({ pos: viaPos, joints: qVia });
-        const goalFromVia = getAllIKSolutions(tools, goalPos, goalYaw, qVia);
-        for (const qGoal of goalFromVia) {
-          if (isSegmentFree(tools, qVia, qGoal, safetyMargin)) {
-            return [qVia, qGoal];
+        const d1 = jointDistance(startJoints, qVia);
+        validViaNodes.push({ pos: viaPos, joints: qVia, cost: d1 });
+        if (d1 < bestCost) {
+          const goalFromVia = getAllIKSolutions(tools, goalPos, goalYaw, qVia);
+          for (const qGoal of goalFromVia) {
+            if (isSegmentFree(tools, qVia, qGoal, safetyMargin)) {
+              const totalCost = d1 + jointDistance(qVia, qGoal);
+              if (totalCost < bestCost) {
+                bestCost = totalCost;
+                bestPath = [qVia, qGoal];
+              }
+              break;
+            }
           }
         }
-        break; // One valid branch per via-point is enough to test first
+        break;
       }
     }
   }
 
-  // 3. Fallback: 2-via-point BFS over reachable collision-free via-nodes
-  const maxNodes = Math.min(validViaNodes.length, 30);
+  if (bestPath) {
+    return bestPath;
+  }
+
+  // 3. Fallback: 2-via-point search over reachable collision-free via-nodes
+  validViaNodes.sort((a, b) => a.cost - b.cost);
+  const maxNodes = Math.min(validViaNodes.length, 25);
   for (let i = 0; i < maxNodes; i++) {
     const nodeA = validViaNodes[i];
     for (const viaPosB of viaPoints) {
@@ -109,7 +132,7 @@ function planJointPath(tools, startJoints, startPos, goalPos, goalYaw, safetyMar
   );
 }
 
-function executeJointPath(tools, path, speedScale = 0.7) {
+function executeJointPath(tools, path, speedScale = 1.0) {
   for (const joints of path) {
     const res = tools.moveJoints(joints, { speedScale });
     if (!res.ok) {
@@ -131,11 +154,11 @@ export async function runMission(tools, context = {}) {
   let currentJoints = startState.joints;
   let currentPos = startState.endEffectorPose.position;
 
-  const hoverOffset = 0.14;
+  const hoverOffset = 0.09;
   const pickHoverPos = [
     targetObj.position[0],
     targetObj.position[1],
-    Math.max(targetObj.position[2] + hoverOffset, 0.24),
+    Math.max(targetObj.position[2] + hoverOffset, 0.17),
   ];
 
   // 1. Move to pre-grasp hover above EM-01
@@ -146,30 +169,23 @@ export async function runMission(tools, context = {}) {
     pickHoverPos,
     targetObj.yaw ?? 0
   );
-  executeJointPath(tools, toPickHover, 0.75);
+  executeJointPath(tools, toPickHover, 1.0);
 
-  // 2. Grasp EM-01 with bounded slip recovery
+  // 2. Descend linearly and grasp EM-01 with bounded slip recovery
   const maxGraspAttempts = 4;
   let grasped = false;
   let latestObjPose = tools.getObjectPose(targetId).data;
+  const graspYaw = latestObjPose.yaw ?? targetObj.yaw ?? 0;
+
+  const descendRes = tools.moveToPose(
+    tools.createTopDownPose(latestObjPose.position, graspYaw),
+    { mode: 'linear', speedScale: 0.9 }
+  );
+  if (!descendRes.ok) {
+    throw new Error(`Descend to grasp failed (${descendRes.code}): ${descendRes.message}`);
+  }
 
   for (let attempt = 1; attempt <= maxGraspAttempts; attempt++) {
-    latestObjPose = tools.getObjectPose(targetId).data;
-    const graspPos = [
-      latestObjPose.position[0],
-      latestObjPose.position[1],
-      latestObjPose.position[2],
-    ];
-    const graspYaw = latestObjPose.yaw ?? targetObj.yaw ?? 0;
-
-    const descendRes = tools.moveToPose(
-      tools.createTopDownPose(graspPos, graspYaw),
-      { mode: 'linear', speedScale: 0.4 }
-    );
-    if (!descendRes.ok) {
-      throw new Error(`Descend to grasp failed (${descendRes.code}): ${descendRes.message}`);
-    }
-
     const closeRes = tools.closeGripper();
     const gripper = tools.inspectGripper().data;
 
@@ -181,10 +197,18 @@ export async function runMission(tools, context = {}) {
     // Recover from GRIPPER_SLIP_FAULT or failed grasp
     tools.openGripper();
     if (attempt < maxGraspAttempts) {
-      tools.moveToPose(
-        tools.createTopDownPose([graspPos[0], graspPos[1], pickHoverPos[2]], graspYaw),
-        { mode: 'linear', speedScale: 0.5 }
+      latestObjPose = tools.getObjectPose(targetId).data;
+      const tcpPos = tools.getEndEffectorPose().data.position;
+      const dXY = Math.hypot(
+        latestObjPose.position[0] - tcpPos[0],
+        latestObjPose.position[1] - tcpPos[1]
       );
+      if (dXY > 0.015) {
+        tools.moveToPose(
+          tools.createTopDownPose(latestObjPose.position, latestObjPose.yaw ?? graspYaw),
+          { mode: 'linear', speedScale: 0.9 }
+        );
+      }
     }
   }
 
@@ -199,8 +223,8 @@ export async function runMission(tools, context = {}) {
     pickHoverPos[2],
   ];
   const liftRes = tools.moveToPose(
-    tools.createTopDownPose(liftPos, latestObjPose.yaw ?? 0),
-    { mode: 'linear', speedScale: 0.5 }
+    tools.createTopDownPose(liftPos, latestObjPose.yaw ?? graspYaw),
+    { mode: 'linear', speedScale: 0.9 }
   );
   if (!liftRes.ok) {
     throw new Error(`Lift after grasp failed (${liftRes.code}): ${liftRes.message}`);
@@ -214,7 +238,7 @@ export async function runMission(tools, context = {}) {
   const destHoverPos = [
     dest.position[0],
     dest.position[1],
-    Math.max(releaseZ + hoverOffset, 0.24),
+    Math.max(releaseZ + hoverOffset, 0.17),
   ];
 
   const toDestHover = planJointPath(
@@ -224,13 +248,13 @@ export async function runMission(tools, context = {}) {
     destHoverPos,
     0
   );
-  executeJointPath(tools, toDestHover, 0.7);
+  executeJointPath(tools, toDestHover, 1.0);
 
   // 5. Descend linearly to safe release height and open gripper
   const placePos = [dest.position[0], dest.position[1], releaseZ];
   const placeRes = tools.moveToPose(
     tools.createTopDownPose(placePos, 0),
-    { mode: 'linear', speedScale: 0.35 }
+    { mode: 'linear', speedScale: 0.9 }
   );
   if (!placeRes.ok) {
     throw new Error(`Descend to place failed (${placeRes.code}): ${placeRes.message}`);
@@ -244,7 +268,7 @@ export async function runMission(tools, context = {}) {
   // 6. Retreat linearly to hover height
   const retreatRes = tools.moveToPose(
     tools.createTopDownPose(destHoverPos, 0),
-    { mode: 'linear', speedScale: 0.5 }
+    { mode: 'linear', speedScale: 0.9 }
   );
   if (!retreatRes.ok) {
     throw new Error(`Retreat failed (${retreatRes.code}): ${retreatRes.message}`);
@@ -252,7 +276,7 @@ export async function runMission(tools, context = {}) {
 
   const missionStatus = tools.getMissionStatus().data;
   return {
-    controller: 'dynamic-atlas-l1',
+    controller: 'dynamic-atlas-l2-optimized',
     scenarioId: env.scenarioId,
     seed: context.seed ?? env.seed,
     missionStatus,
